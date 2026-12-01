@@ -15,14 +15,17 @@ A source file that is instantiated more than once (included under several parent
 or through a file that is itself replicated) gets one set of offsets instead, relative to the
 start of the region it is included under (or to 0 at the top level):
 
-    #define <ID>_OFFSET 0x...UL  /* <name> */
+    #define <FILE>_<ID>_OFFS 0x...UL  /* <name> */
 
-so an address is `SUB_A_BASE + UART_OFFSET`. Here <ID> is qualified only by the path below the
-include point, and only if the id repeats within one instance. All instances must place the
-file's regions at the same offsets (`c-replica-mismatch` otherwise).
+with <FILE> the source file stem, so `uart.yml` included under `uart0` and `uart1` gives
+`UART_REG0_OFFS`, and an address is `UART1_BASE + UART_REG0_OFFS`. The including header only
+holds the instance bases; addresses inside a replicated file are never resolved. <ID> is
+qualified only by the path below the include point, and only if the id repeats within one
+instance. Offsets are padded to the widest offset in their header. All instances must place
+the file's regions at the same offsets (`c-replica-mismatch` otherwise).
 
-A top-level region with children (top level of its instance, for offsets) gets its own
-paragraph, with its descendants directly below it. Macro names that collide anywhere in the
+A top-level region (of its instance) whose children are written in the same file gets its own
+paragraph, with those descendants directly below it. Macro names that collide anywhere in the
 generated headers are reported as errors (`c-name-clash`).
 """
 
@@ -49,8 +52,12 @@ def _comment(text: str) -> str:
     return text.replace("*/", "* /")
 
 
+def _ident(text: str) -> str:
+    return re.sub(r"[^A-Za-z0-9]", "_", text).upper()
+
+
 def _guard(rel: PurePosixPath) -> str:
-    return "MMAPC_" + re.sub(r"[^A-Za-z0-9]", "_", str(rel)).upper()
+    return "MMAPC_" + _ident(str(rel))
 
 
 @dataclass
@@ -126,7 +133,7 @@ def generate(mm: MemoryMap, diags: Diagnostics, opts: TargetOptions) -> dict[Pur
         src = r.loc.path
         if src in replicated:
             path = instance_of[id(r)].local_path(r) if r.id in local_ambiguous[src] else (r.id,)
-            return "_".join(path).upper() + "_OFFSET"
+            return f"{_ident(src.stem)}_{'_'.join(path).upper()}_OFFS"
         path = r.path if abs_counts[r.id] > 1 else (r.id,)
         return "_".join(path).upper() + "_BASE"
 
@@ -208,16 +215,24 @@ def generate(mm: MemoryMap, diags: Diagnostics, opts: TargetOptions) -> dict[Pur
             bases = list(dict.fromkeys(macro(i.parent) if i.parent else "0" for i in insts))
             lines += ["", f"/* Offsets from the base of each instance: {', '.join(bases)}. */"]
         name_w = max([0] + [len(macro(r)) for _, r in entries])
+        # Offsets are padded to the widest one in this header; addresses to the address width.
+        lit_w = width
+        if src in replicated:
+            lit_w = max(len(f"{value(r, insts[0]):X}") for _, r in entries)
+
+        def paragraph(r: Region, src: Path = src) -> bool:  # children written in this file
+            return any(c.loc.path == src for c in r.children)
+
         prev_top: Region | None = None
         for i, (depth, r) in enumerate(entries):
             # Blank line before the first entry and around top-level regions with children.
             if i == 0:
                 lines.append("")
             if depth == 0:
-                if prev_top is not None and (r.children or prev_top.children):
+                if prev_top is not None and (paragraph(r) or paragraph(prev_top)):
                     lines.append("")
                 prev_top = r
-            lit = _literal(value(r, insts[0]), width)
+            lit = _literal(value(r, insts[0]), lit_w)
             lines.append(f"#define {macro(r):<{name_w}} {lit}  /* {_comment(r.name)} */")
         lines += ["", f"#endif /* {guard} */", ""]
         out[rel] = "\n".join(lines)

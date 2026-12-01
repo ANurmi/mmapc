@@ -138,10 +138,10 @@ def test_replicated_file_gets_one_set_of_offsets(replicated_map):
         """
         /* Offsets from the base of each instance: SUB_A_BASE, SUB_B_BASE. */
 
-        #define UART_OFFSET 0x0000UL  /* UART */
+        #define SUB_UART_OFFS 0x000UL  /* UART */
 
-        #define DMA_OFFSET  0x0100UL  /* DMA */
-        #define CTRL_OFFSET 0x0100UL  /* Control */
+        #define SUB_DMA_OFFS  0x100UL  /* DMA */
+        #define SUB_CTRL_OFFS 0x100UL  /* Control */
 
         #endif /* MMAPC_SUB_H */
         """
@@ -158,10 +158,10 @@ def test_replicated_offsets_compile_with_correct_values(replicated_map, tmp_path
         dedent(
             """\
             #include "top.h"
-            _Static_assert(SUB_A_BASE + UART_OFFSET == 0x0000u, "sub_a.uart");
-            _Static_assert(SUB_B_BASE + UART_OFFSET == 0x1000u, "sub_b.uart");
-            _Static_assert(SUB_B_BASE + DMA_OFFSET == 0x1100u, "sub_b.dma");
-            _Static_assert(SUB_B_BASE + CTRL_OFFSET == 0x1100u, "sub_b.dma.ctrl");
+            _Static_assert(SUB_A_BASE + SUB_UART_OFFS == 0x0000u, "sub_a.uart");
+            _Static_assert(SUB_B_BASE + SUB_UART_OFFS == 0x1000u, "sub_b.uart");
+            _Static_assert(SUB_B_BASE + SUB_DMA_OFFS == 0x1100u, "sub_b.dma");
+            _Static_assert(SUB_B_BASE + SUB_CTRL_OFFS == 0x1100u, "sub_b.dma.ctrl");
             """
         )
     )
@@ -170,6 +170,47 @@ def test_replicated_offsets_compile_with_correct_values(replicated_map, tmp_path
          f"-I{out_dir}", str(src)],
         check=True,
     )  # fmt: skip
+
+
+def test_replicated_peripheral_example(tmp_path):
+    # The layout of example.txt: top.h holds only instance bases, uart.h one set of offsets.
+    tops = """\
+        - { id: imem,  name: IMEM,  start: 0x10000000, size: 64K }
+        - { id: dmem,  name: DMEM,  start: 0x20000000, size: 64K }
+        - { id: uart0, name: UART0, start: 0x30000000, size: 64K, children: [{include: uart.yml}] }
+        - { id: uart1, name: UART1, start: 0x30010000, size: 64K, children: [{include: uart.yml}] }
+        """
+    uart = """\
+        regions:
+          - { id: reg0, name: R0, size: 4 }
+          - { id: reg1, name: R1, size: 4 }
+          - { id: reg2, name: R2, size: 4 }
+        """
+    out, diags = generate(write(tmp_path, {"top.yml": top(tops), "uart.yml": uart}))
+    assert diags.items == []
+    assert (
+        dedent(
+            """\
+            #define IMEM_BASE  0x10000000UL  /* IMEM */
+            #define DMEM_BASE  0x20000000UL  /* DMEM */
+            #define UART0_BASE 0x30000000UL  /* UART0 */
+            #define UART1_BASE 0x30010000UL  /* UART1 */
+            """
+        )
+        in out[PurePosixPath("top.h")]
+    )
+    uart_h = out[PurePosixPath("uart.h")]
+    assert (
+        dedent(
+            """\
+            #define UART_REG0_OFFS 0x0UL  /* R0 */
+            #define UART_REG1_OFFS 0x4UL  /* R1 */
+            #define UART_REG2_OFFS 0x8UL  /* R2 */
+            """
+        )
+        in uart_h
+    )
+    assert "_BASE " not in uart_h
 
 
 def test_single_nested_include_stays_absolute(tmp_path):
@@ -211,10 +252,10 @@ def test_nested_replication_composes_offsets(tmp_path):
     assert diags.items == []
     pair_h, sub_h = out[PurePosixPath("pair.h")], out[PurePosixPath("sub.h")]
     assert "instance: P_BASE, Q_BASE." in pair_h
-    assert "#define X_OFFSET 0x00000000UL  /* X */" in pair_h
-    assert "#define Y_OFFSET 0x00000100UL  /* Y */" in pair_h
-    assert "instance: X_OFFSET, Y_OFFSET." in sub_h
-    assert "#define U_OFFSET   0x00000010UL  /* U */" in sub_h  # Q_BASE + Y_OFFSET + U_OFFSET
+    assert "#define PAIR_X_OFFS 0x000UL  /* X */" in pair_h
+    assert "#define PAIR_Y_OFFS 0x100UL  /* Y */" in pair_h
+    assert "instance: PAIR_X_OFFS, PAIR_Y_OFFS." in sub_h
+    assert "#define SUB_U_OFFS   0x10UL  /* U */" in sub_h  # Q_BASE + PAIR_Y_OFFS + SUB_U_OFFS
 
 
 def test_ids_repeated_within_a_replica_are_qualified_locally(tmp_path):
@@ -230,8 +271,8 @@ def test_ids_repeated_within_a_replica_are_qualified_locally(tmp_path):
     out, diags = generate(write(tmp_path, {"top.yml": top(tops), "sub.yml": sub}))
     assert diags.items == []
     sub_h = out[PurePosixPath("sub.h")]
-    assert "#define A_CTRL_OFFSET 0x00000000UL  /* C */" in sub_h
-    assert "#define B_CTRL_OFFSET 0x00000010UL  /* C */" in sub_h
+    assert "#define SUB_A_CTRL_OFFS 0x00UL  /* C */" in sub_h
+    assert "#define SUB_B_CTRL_OFFS 0x10UL  /* C */" in sub_h
 
 
 def test_replicas_at_different_offsets_are_rejected(tmp_path):
@@ -253,17 +294,19 @@ def test_replicas_at_different_offsets_are_rejected(tmp_path):
 
 
 def test_offset_name_clash_across_replicated_files(tmp_path):
+    # Two replicated files with the same stem in different directories.
     tops = """\
-        - { id: p, name: P, start: 0x000, size: 0x100, children: [ { include: s1.yml } ] }
-        - { id: q, name: Q, start: 0x100, size: 0x100, children: [ { include: s1.yml } ] }
-        - { id: r, name: R, start: 0x200, size: 0x100, children: [ { include: s2.yml } ] }
-        - { id: s, name: S, start: 0x300, size: 0x100, children: [ { include: s2.yml } ] }
+        - { id: p, name: P, start: 0x000, size: 0x100, children: [ { include: a/uart.yml } ] }
+        - { id: q, name: Q, start: 0x100, size: 0x100, children: [ { include: a/uart.yml } ] }
+        - { id: r, name: R, start: 0x200, size: 0x100, children: [ { include: b/uart.yml } ] }
+        - { id: s, name: S, start: 0x300, size: 0x100, children: [ { include: b/uart.yml } ] }
         """
-    regs = "regions:\n  - { id: uart, name: UART, size: 4 }\n"
-    out, diags = generate(write(tmp_path, {"top.yml": top(tops), "s1.yml": regs, "s2.yml": regs}))
+    regs = "regions:\n  - { id: reg, name: Reg, size: 4 }\n"
+    files = {"top.yml": top(tops), "a/uart.yml": regs, "b/uart.yml": regs}
+    out, diags = generate(write(tmp_path, files))
     assert out == {}
     assert diags.codes() == ["c-name-clash"]
-    assert "'UART_OFFSET'" in diags.items[0].message
+    assert "'UART_REG_OFFS'" in diags.items[0].message
 
 
 def test_qualified_name_clash(tmp_path):
