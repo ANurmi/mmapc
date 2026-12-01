@@ -741,3 +741,60 @@ def test_cli_no_map_on_errors(tmp_path, capsys):
 def test_cli_lint_only_flag(argv, capsys):
     assert main([*argv, str(REPO_SRC / "top.yml")]) == 0
     assert capsys.readouterr().out.startswith("Memory map")
+
+
+def test_replicated_include_starts_are_relative(uart_map):
+    mm, diags = lint(uart_map)
+    assert diags.items == [], [d.render() for d in diags.items]
+    got = {r.qualname: (r.start, r.end) for r in mm.walk()}
+    for base in (0x3000_0000, 0x3001_0000):
+        name = "uart0" if base == 0x3000_0000 else "uart1"
+        assert got[f"{name}.reg0"] == (base, base + 4)
+        assert got[f"{name}.reg1"] == (base + 4, base + 8)
+        assert got[f"{name}.fifo"] == (base + 0x100, base + 0x200)
+        assert got[f"{name}.fifo.data"] == (base + 0x180, base + 0x184)
+
+
+def test_relative_start_out_of_bounds_mentions_offset(tmp_path):
+    files = {
+        "top.yml": top(
+            """\
+            - { id: p, name: P, start: 0x1000, size: 0x100, children: [{include: sub.yml}] }
+            """
+        ),
+        "sub.yml": "regions:\n  - { id: r, name: R, start: 0x200, size: 4 }\n",
+    }
+    mm, diags = lint(write(tmp_path, files))
+    assert diags.codes() == ["out-of-bounds"]
+    assert "starts at 0x00001200 (0x200 from the start of 'p')" in diags.items[0].message
+
+
+def test_top_level_include_starts_stay_absolute(tmp_path):
+    files = {
+        "top.yml": top("- include: sub.yml\n"),
+        "sub.yml": "regions:\n  - { id: r, name: R, start: 0x200, size: 4 }\n",
+    }
+    mm, diags = lint(write(tmp_path, files))
+    assert diags.items == []
+    assert starts(mm)["r"] == (0x200, 0x204)
+
+
+def test_same_file_included_twice_in_one_list(tmp_path):
+    files = {
+        "top.yml": top(
+            """\
+            - id: p
+              name: P
+              start: 0
+              size: 0x100
+              children:
+                - include: sub.yml
+                - include: sub.yml
+            """
+        ),
+        "sub.yml": "regions:\n  - { id: r, name: R, size: 4 }\n",
+    }
+    mm, diags = lint(write(tmp_path, files))
+    assert diags.codes() == ["duplicate-id"]  # no duplicate-name warning on top of it
+    assert "include each copy under its own parent region" in diags.items[0].message
+    assert diags.items[0].notes == []

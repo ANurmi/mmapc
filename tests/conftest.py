@@ -42,3 +42,47 @@ def replicated_map(tmp_path: Path) -> Path:
     top = tmp_path / "top.yml"
     top.write_text(dedent(REPLICATED_TOP))
     return top
+
+
+# The preferred way to instantiate a peripheral several times: one file, included under one
+# wrapper region per instance. Its `start`s are offsets from the wrapper's start.
+UART_TOP = """\
+memory:
+  address_bits: 32
+  regions:
+    - { id: imem,  name: Instruction Memory, start: 0x10000000, size: 64K }
+    - { id: dmem,  name: Data Memory,        start: 0x20000000, size: 64K }
+    - id: uart0
+      name: UART0
+      start: 0x30000000
+      size: 64K
+      children:
+        - include: uart.yml
+    - id: uart1
+      name: UART1
+      start: 0x30010000
+      size: 64K
+      children:
+        - include: uart.yml
+"""
+
+UART_SUB = """\
+regions:
+  - { id: reg0, name: Register 0, start: 0x0, size: 4 }
+  - { id: reg1, name: Register 1, size: 4 }   # implicit: right after reg0
+  - id: fifo
+    name: FIFO
+    start: 0x100
+    size: 0x100
+    children:
+      - { id: data, name: Data, start: 0x180, size: 4 }   # also relative to the instance
+"""
+
+
+@pytest.fixture
+def uart_map(tmp_path: Path) -> Path:
+    """`uart.yml` included under `uart0` and `uart1`; returns the top file."""
+    (tmp_path / "uart.yml").write_text(dedent(UART_SUB))
+    top = tmp_path / "top.yml"
+    top.write_text(dedent(UART_TOP))
+    return top

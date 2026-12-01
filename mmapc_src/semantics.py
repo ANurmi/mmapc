@@ -4,6 +4,12 @@ Also resolves each region's exclusive `end` address (open-ended regions, i.e. th
 without `size`, extend to the end of their parent or of the address space), and the
 `start` of children that omit it: such a child is placed right after its preceding
 sibling in source order, or at its parent's start if it is the first child.
+
+Explicit starts are relative to the source file's *base*: 0 for the top file and files
+included at the top level, else the start of the region the file is included under. So a file
+such as `uart.yml` can be included under `uart0` and `uart1` and its `start`s are register
+offsets in both. A region opens a new base when it is written in a different file than its
+parent; its same-file descendants share it.
 """
 
 from __future__ import annotations
@@ -27,7 +33,7 @@ class _Analyzer:
     def run(self) -> None:
         space_end = 1 << self.mm.address_bits
         self.set_paths(self.mm.regions, ())
-        self.layout(self.mm.regions, 0, space_end, None)
+        self.layout(self.mm.regions, 0, space_end, None, 0)
         self.unique(self.mm.regions)
 
     def set_paths(self, regions: list[Region], prefix: tuple[str, ...]) -> None:
@@ -35,7 +41,10 @@ class _Analyzer:
             r.path = (*prefix, r.id)
             self.set_paths(r.children, r.path)
 
-    def layout(self, regions: list[Region], lo: int, hi: int, parent: Region | None) -> None:
+    def layout(
+        self, regions: list[Region], lo: int, hi: int, parent: Region | None, base: int
+    ) -> None:
+        """`base` is what explicit starts written in the parent's file are relative to."""
         container = (
             f"parent '{parent.qualname}' {self.span(lo, hi)}"
             if parent
@@ -45,6 +54,8 @@ class _Analyzer:
         prev: Region | None = None
         for r in regions:
             how = ""
+            # Included under `parent` from another file: its starts are relative to `parent`.
+            r_base = parent.start if parent and r.loc.path != parent.loc.path else base
             if r.implicit_start:
                 if cursor is None:
                     # The previous sibling could not be placed (already reported).
@@ -52,6 +63,9 @@ class _Analyzer:
                     continue
                 r.start = cursor
                 how = f" (implicitly, after '{prev.id}')" if prev else " (implicitly)"
+            elif r_base:
+                how = f" (0x{r.start:X} from the start of '{parent.qualname}')"
+                r.start += r_base
             prev, cursor = r, None
             if not lo <= r.start < hi:
                 self.diags.error(
@@ -77,7 +91,7 @@ class _Analyzer:
                     )
             # Don't place a following implicit sibling after a region that already overflows.
             cursor = r.end if r.end <= hi else None
-            self.layout(r.children, r.start, r.end, r)
+            self.layout(r.children, r.start, r.end, r, r_base)
         self.overlaps(regions)
 
     def overlaps(self, regions: list[Region]) -> None:
@@ -106,15 +120,23 @@ class _Analyzer:
         by_name: dict[str, Region] = {}
         for r in regions:
             if r.id in by_id:
+                first = by_id[r.id]
+                hint = "ids must be unique among siblings"
+                if first.loc == r.loc:
+                    # The same source region twice: one file included twice in one list.
+                    hint = (
+                        f"'{r.loc.path.name}' is included more than once in the same list; "
+                        "include each copy under its own parent region instead"
+                    )
                 self.diags.error(
                     "duplicate-id",
-                    f"duplicate region id '{r.qualname}' (ids must be unique among siblings)",
+                    f"duplicate region id '{r.qualname}' ({hint})",
                     r.at("id"),
-                    [(by_id[r.id].at("id"), "first defined here")],
+                    [] if first.loc == r.loc else [(first.at("id"), "first defined here")],
                 )
             else:
                 by_id[r.id] = r
-            if r.name in by_name:
+            if r.name in by_name and by_name[r.name].loc != r.loc:
                 self.diags.warning(
                     "duplicate-name",
                     f"region '{r.qualname}' reuses name '{r.name}' of a sibling",

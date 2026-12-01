@@ -371,3 +371,19 @@ def test_cli_lint_only_writes_nothing(tmp_path, monkeypatch):
     monkeypatch.chdir(tmp_path)
     assert main(["-l", "-q", str(REPO_SRC / "top.yml")]) == 0
     assert list(tmp_path.iterdir()) == []
+
+
+def test_replicated_peripheral_with_register_offsets(uart_map):
+    out, diags = generate(uart_map)
+    assert diags.items == []
+    uart_h = out[PurePosixPath("uart.h")]
+    for line in [
+        "#define UART_REG0_OFFS 0x000UL  /* Register 0 */",
+        "#define UART_REG1_OFFS 0x004UL  /* Register 1 */",
+        "#define UART_FIFO_OFFS 0x100UL  /* FIFO */",
+        "#define UART_DATA_OFFS 0x180UL  /* Data */",
+    ]:
+        assert line in uart_h
+    top_h = out[PurePosixPath("top.h")]
+    assert "#define UART0_BASE 0x30000000UL  /* UART0 */" in top_h
+    assert "#define UART1_BASE 0x30010000UL  /* UART1 */" in top_h

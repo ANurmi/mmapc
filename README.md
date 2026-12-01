@@ -65,6 +65,18 @@ A file with only `regions:`, like `peripherals.yml` above, can also be the sourc
 
 - A child region can leave out `start` if it gives a `size`. It's then placed right after the previous sibling in source order, or at the parent's start if it's the first child. Top-level regions always need a `start`.
 
+- A file can be included more than once. This is the preferred way to instantiate a peripheral several times: include it under one region per instance. `start`s in an included file are relative to the start of the region it is included under, so they are offsets within the peripheral (a file included at the top level keeps absolute addresses):
+
+  ```yaml
+  # top.yml
+      - { id: uart0, name: UART0, start: 0x30000000, size: 64K, children: [ { include: uart.yml } ] }
+      - { id: uart1, name: UART1, start: 0x30010000, size: 64K, children: [ { include: uart.yml } ] }
+  # uart.yml
+  regions:
+    - { id: reg0, name: Register 0, start: 0x0, size: 4 }
+    - { id: reg2, name: Register 2, start: 0x8, size: 4 }
+  ```
+
 - `id` must be a valid identifier and unique among its siblings. Regions under different parents may share an id, so you can include the same subsystem file under several parents. The hierarchy tells them apart, e.g. `sub_a.uart` and `sub_b.uart`. `name` is a free-form label.
 - Generated names keep the plain id when no other region uses it. An id used more than once is qualified with its path in flat namespaces: `SUB_A_UART_BASE` in C (for files included only once; see below), `SubAUartAddr` in SystemVerilog and `sub_a_uart` in memmap. Adding a second region with an existing id therefore renames the generated names of both.
 - Numbers can be decimal, `0x` hex or `0b` binary, optionally with `_` separators and a `K`/`M`/`G` suffix (powers of 1024).
