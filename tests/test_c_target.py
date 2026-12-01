@@ -126,22 +126,144 @@ def test_case_insensitive_id_clash(tmp_path):
     assert diags.codes() == ["c-name-clash"]
 
 
-def test_replicated_ids_are_qualified(replicated_map):
+def test_replicated_file_gets_one_set_of_offsets(replicated_map):
     out, diags = generate(replicated_map)
     assert diags.items == []
     top_h, sub_h = out[PurePosixPath("top.h")], out[PurePosixPath("sub.h")]
     assert "#define SUB_A_BASE 0x0000UL  /* Subsystem A */" in top_h
-    assert "#define ROM_BASE   0x2000UL  /* ROM */" in top_h  # unique: not qualified
-    # The shared file's header has both instances.
-    for line in [
-        "#define SUB_A_UART_BASE     0x0000UL  /* UART */",
-        "#define SUB_A_DMA_BASE      0x0100UL  /* DMA */",
-        "#define SUB_A_DMA_CTRL_BASE 0x0100UL  /* Control */",
-        "#define SUB_B_UART_BASE     0x1000UL  /* UART */",
-        "#define SUB_B_DMA_CTRL_BASE 0x1100UL  /* Control */",
-    ]:
-        assert line in sub_h
-    assert "\n#define UART_BASE" not in sub_h
+    assert "#define SUB_B_BASE 0x1000UL  /* Subsystem B */" in top_h
+    assert "#define ROM_BASE   0x2000UL  /* ROM */" in top_h
+    # One set of instance-relative offsets, not one block of addresses per instance.
+    assert sub_h.split("#define MMAPC_SUB_H\n", 1)[1] == dedent(
+        """
+        /* Offsets from the base of each instance: SUB_A_BASE, SUB_B_BASE. */
+
+        #define UART_OFFSET 0x0000UL  /* UART */
+
+        #define DMA_OFFSET  0x0100UL  /* DMA */
+        #define CTRL_OFFSET 0x0100UL  /* Control */
+
+        #endif /* MMAPC_SUB_H */
+        """
+    )
+    assert "_BASE" not in sub_h.split("*/", 2)[2]
+
+
+@pytest.mark.skipif(CC is None, reason="no C compiler")
+def test_replicated_offsets_compile_with_correct_values(replicated_map, tmp_path):
+    out_dir = tmp_path / "gen"
+    assert main(["-q", "-t", "c", "-o", str(out_dir), str(replicated_map)]) == 0
+    src = tmp_path / "check.c"
+    src.write_text(
+        dedent(
+            """\
+            #include "top.h"
+            _Static_assert(SUB_A_BASE + UART_OFFSET == 0x0000u, "sub_a.uart");
+            _Static_assert(SUB_B_BASE + UART_OFFSET == 0x1000u, "sub_b.uart");
+            _Static_assert(SUB_B_BASE + DMA_OFFSET == 0x1100u, "sub_b.dma");
+            _Static_assert(SUB_B_BASE + CTRL_OFFSET == 0x1100u, "sub_b.dma.ctrl");
+            """
+        )
+    )
+    subprocess.run(
+        [CC, "-std=c11", "-Wall", "-Wextra", "-Werror", "-pedantic", "-fsyntax-only",
+         f"-I{out_dir}", str(src)],
+        check=True,
+    )  # fmt: skip
+
+
+def test_single_nested_include_stays_absolute(tmp_path):
+    out, diags = generate(
+        write(
+            tmp_path,
+            {
+                "top.yml": top(
+                    """\
+                    - id: p
+                      name: P
+                      start: 0x100
+                      size: 0x100
+                      children:
+                        - include: sub.yml
+                    """
+                ),
+                "sub.yml": "regions:\n  - { id: u, name: U, size: 4 }\n",
+            },
+        )
+    )
+    assert diags.items == []
+    assert "#define U_BASE 0x00000100UL  /* U */" in out[PurePosixPath("sub.h")]
+
+
+def test_nested_replication_composes_offsets(tmp_path):
+    # pair.yml holds two copies of sub.yml and is itself included twice.
+    sub = "regions:\n  - { id: pad, name: Pad, size: 0x10 }\n  - { id: u, name: U, size: 4 }\n"
+    pair = """\
+        regions:
+          - { id: x, name: X, size: 0x100, children: [ { include: sub.yml } ] }
+          - { id: y, name: Y, size: 0x100, children: [ { include: sub.yml } ] }
+        """
+    tops = """\
+        - { id: p, name: P, start: 0x1000, size: 0x1000, children: [ { include: pair.yml } ] }
+        - { id: q, name: Q, start: 0x2000, size: 0x1000, children: [ { include: pair.yml } ] }
+        """
+    out, diags = generate(write(tmp_path, {"top.yml": top(tops), "pair.yml": pair, "sub.yml": sub}))
+    assert diags.items == []
+    pair_h, sub_h = out[PurePosixPath("pair.h")], out[PurePosixPath("sub.h")]
+    assert "instance: P_BASE, Q_BASE." in pair_h
+    assert "#define X_OFFSET 0x00000000UL  /* X */" in pair_h
+    assert "#define Y_OFFSET 0x00000100UL  /* Y */" in pair_h
+    assert "instance: X_OFFSET, Y_OFFSET." in sub_h
+    assert "#define U_OFFSET   0x00000010UL  /* U */" in sub_h  # Q_BASE + Y_OFFSET + U_OFFSET
+
+
+def test_ids_repeated_within_a_replica_are_qualified_locally(tmp_path):
+    sub = """\
+        regions:
+          - { id: a, name: A, size: 0x10, children: [ { id: ctrl, name: C, size: 4 } ] }
+          - { id: b, name: B, size: 0x10, children: [ { id: ctrl, name: C, size: 4 } ] }
+        """
+    tops = """\
+        - { id: p, name: P, start: 0x000, size: 0x100, children: [ { include: sub.yml } ] }
+        - { id: q, name: Q, start: 0x100, size: 0x100, children: [ { include: sub.yml } ] }
+        """
+    out, diags = generate(write(tmp_path, {"top.yml": top(tops), "sub.yml": sub}))
+    assert diags.items == []
+    sub_h = out[PurePosixPath("sub.h")]
+    assert "#define A_CTRL_OFFSET 0x00000000UL  /* C */" in sub_h
+    assert "#define B_CTRL_OFFSET 0x00000010UL  /* C */" in sub_h
+
+
+def test_replicas_at_different_offsets_are_rejected(tmp_path):
+    tops = """\
+        - id: p
+          name: P
+          start: 0
+          size: 0x100
+          children:
+            - { id: pre, name: Pre, size: 0x10 }
+            - include: sub.yml
+        - { id: q, name: Q, start: 0x100, size: 0x100, children: [ { include: sub.yml } ] }
+        """
+    sub = "regions:\n  - { id: u, name: U, size: 4 }\n"
+    out, diags = generate(write(tmp_path, {"top.yml": top(tops), "sub.yml": sub}))
+    assert out == {}
+    assert diags.codes() == ["c-replica-mismatch"]
+    assert "'p.u' is at +0x10 and 'q.u' at +0x0" in diags.items[0].message
+
+
+def test_offset_name_clash_across_replicated_files(tmp_path):
+    tops = """\
+        - { id: p, name: P, start: 0x000, size: 0x100, children: [ { include: s1.yml } ] }
+        - { id: q, name: Q, start: 0x100, size: 0x100, children: [ { include: s1.yml } ] }
+        - { id: r, name: R, start: 0x200, size: 0x100, children: [ { include: s2.yml } ] }
+        - { id: s, name: S, start: 0x300, size: 0x100, children: [ { include: s2.yml } ] }
+        """
+    regs = "regions:\n  - { id: uart, name: UART, size: 4 }\n"
+    out, diags = generate(write(tmp_path, {"top.yml": top(tops), "s1.yml": regs, "s2.yml": regs}))
+    assert out == {}
+    assert diags.codes() == ["c-name-clash"]
+    assert "'UART_OFFSET'" in diags.items[0].message
 
 
 def test_qualified_name_clash(tmp_path):
