@@ -34,11 +34,11 @@ from __future__ import annotations
 import os
 import re
 from collections import Counter
-from dataclasses import dataclass, field
 from pathlib import Path, PurePosixPath
 
 from ..diagnostics import Diagnostics
 from ..model import MemoryMap, Region
+from .instances import Instance, check_replicas, collect
 from .options import TargetOptions
 
 _U32_MAX = 0xFFFF_FFFF
@@ -60,45 +60,6 @@ def _guard(rel: PurePosixPath) -> str:
     return "MMAPC_" + _ident(str(rel))
 
 
-@dataclass
-class _Instance:
-    """One splice of a source file's regions into the map."""
-
-    parent: Region | None  # region the file is included under; None at the top level
-    entries: list[tuple[int, Region]] = field(default_factory=list)  # (depth, region)
-
-    @property
-    def base(self) -> int:
-        return self.parent.start if self.parent else 0
-
-    def local_path(self, r: Region) -> tuple[str, ...]:
-        return r.path[len(self.parent.path) if self.parent else 0 :]
-
-
-def _instances(mm: MemoryMap) -> dict[Path, list[_Instance]]:
-    """Each source file's instances, in map order. A region starts a new instance when it is
-    written in a different file than its parent; its same-file descendants join that one."""
-    out: dict[Path, list[_Instance]] = {src: [] for src in mm.files}
-
-    def walk(regions: list[Region], parent: Region | None, inst: _Instance | None, depth: int):
-        for r in regions:
-            src = r.loc.path
-            if parent is None or parent.loc.path != src:
-                # Siblings spliced from the same include share an instance.
-                cur = out[src][-1] if out[src] and out[src][-1].parent is parent else None
-                if cur is None:
-                    cur = _Instance(parent)
-                    out[src].append(cur)
-                d = 0
-            else:
-                cur, d = inst, depth
-            cur.entries.append((d, r))
-            walk(r.children, r, cur, d + 1)
-
-    walk(mm.regions, None, None, 0)
-    return out
-
-
 def generate(mm: MemoryMap, diags: Diagnostics, opts: TargetOptions) -> dict[PurePosixPath, str]:
     width = (mm.address_bits + 3) // 4
     sources = list(mm.files)
@@ -107,62 +68,28 @@ def generate(mm: MemoryMap, diags: Diagnostics, opts: TargetOptions) -> dict[Pur
     def header_of(src: Path) -> PurePosixPath:
         return PurePosixPath(src.relative_to(root).with_suffix(".h").as_posix())
 
-    instances = _instances(mm)
-    replicated = {src for src, insts in instances.items() if len(insts) > 1}
-
+    insts = collect(mm)
+    instances, replicated = insts.by_file, insts.replicated
     # Absolute regions: qualified with their full path when the id repeats among them.
-    instance_of = {
-        id(r): inst for insts in instances.values() for inst in insts for _, r in inst.entries
-    }
-    absolute = [
-        r
-        for src in sources
-        if src not in replicated
-        for inst in instances[src]
-        for _, r in inst.entries
-    ]
-    abs_counts = Counter(r.id for r in absolute)
-    # Replicated regions: qualified with their path below the include point when the id
-    # repeats within the instance. Only the first instance is emitted.
-    local_ambiguous = {
-        src: {i for i, n in Counter(r.id for _, r in instances[src][0].entries).items() if n > 1}
-        for src in replicated
-    }
+    abs_counts = Counter(
+        r.id for src in sources if src not in replicated for _, r in insts.emitted(src)
+    )
 
     def macro(r: Region) -> str:
         src = r.loc.path
         if src in replicated:
-            path = instance_of[id(r)].local_path(r) if r.id in local_ambiguous[src] else (r.id,)
-            return f"{_ident(src.stem)}_{'_'.join(path).upper()}_OFFS"
+            return f"{_ident(src.stem)}_{'_'.join(insts.local_name(r)).upper()}_OFFS"
         path = r.path if abs_counts[r.id] > 1 else (r.id,)
         return "_".join(path).upper() + "_BASE"
 
-    def value(r: Region, inst: _Instance) -> int:
+    def value(r: Region, inst: Instance) -> int:
         return r.start - inst.base if r.loc.path in replicated else r.start
 
     # Every instance of a replicated file must lay its regions out identically.
-    for src in sources:
-        if src not in replicated:
-            continue
-        first, *rest = instances[src]
-        want = [value(r, first) for _, r in first.entries]
-        for inst in rest:
-            got = [value(r, inst) for _, r in inst.entries]
-            if got != want:
-                k = next(k for k, (g, w) in enumerate(zip(got, want, strict=True)) if g != w)
-                ref, bad = first.entries[k][1], inst.entries[k][1]
-                diags.error(
-                    "c-replica-mismatch",
-                    f"'{src.name}' is included more than once but its regions are not at the "
-                    f"same offsets: '{ref.qualname}' is at +0x{value(ref, first):X} and "
-                    f"'{bad.qualname}' at +0x{value(bad, inst):X}",
-                    bad.at("id"),
-                    [(ref.at("id"), f"'{ref.qualname}' defined here")],
-                )
-                break
+    check_replicas(insts, diags, "c-replica-mismatch", lambda r, i: f"+0x{value(r, i):X}")
 
     # Macro names must be unique across all headers.
-    emitted = [r for src in sources for inst in instances[src][:1] for _, r in inst.entries]
+    emitted = [r for src in sources for _, r in insts.emitted(src)]
     by_macro: dict[str, Region] = {}
     for r in emitted:
         name = macro(r)
@@ -209,16 +136,16 @@ def generate(mm: MemoryMap, diags: Diagnostics, opts: TargetOptions) -> dict[Pur
                 )
                 lines.append(f'#include "{target}"')
 
-        insts = instances[src]
-        entries = insts[0].entries if insts else []
+        file_insts = instances[src]
+        entries = file_insts[0].entries if file_insts else []
         if src in replicated:
-            bases = list(dict.fromkeys(macro(i.parent) if i.parent else "0" for i in insts))
+            bases = list(dict.fromkeys(macro(i.parent) if i.parent else "0" for i in file_insts))
             lines += ["", f"/* Offsets from the base of each instance: {', '.join(bases)}. */"]
         name_w = max([0] + [len(macro(r)) for _, r in entries])
         # Offsets are padded to the widest one in this header; addresses to the address width.
         lit_w = width
         if src in replicated:
-            lit_w = max(len(f"{value(r, insts[0]):X}") for _, r in entries)
+            lit_w = max(len(f"{value(r, file_insts[0]):X}") for _, r in entries)
 
         def paragraph(r: Region, src: Path = src) -> bool:  # children written in this file
             return any(c.loc.path == src for c in r.children)
@@ -232,7 +159,7 @@ def generate(mm: MemoryMap, diags: Diagnostics, opts: TargetOptions) -> dict[Pur
                 if prev_top is not None and (paragraph(r) or paragraph(prev_top)):
                     lines.append("")
                 prev_top = r
-            lit = _literal(value(r, insts[0]), lit_w)
+            lit = _literal(value(r, file_insts[0]), lit_w)
             lines.append(f"#define {macro(r):<{name_w}} {lit}  /* {_comment(r.name)} */")
         lines += ["", f"#endif /* {guard} */", ""]
         out[rel] = "\n".join(lines)

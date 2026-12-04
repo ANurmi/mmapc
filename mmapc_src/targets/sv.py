@@ -9,6 +9,26 @@ For each region the package has:
   and a localparam `<Id>Map`, where a leaf child is an `addr_rule_t` and a parent child
   is its own `<child>_map_t`.
 The top-level `addr_map_t` / `AddressMap` holds `num` and the top-level regions.
+
+Like the C target, a source file that is instantiated more than once (included under several
+parents, directly or through a replicated file) is described once, by portable offsets
+relative to the start of the region each instance is included under:
+
+    localparam addr_rule_t <File><Id>Offs = '{start_addr: <offset>, end_addr: <offset + size>};
+
+with <File> the camel-cased source stem and <Id> the camel-cased id, qualified by the path
+below the include point only if the id repeats within one instance (`uart.yml` -> `UartReg0Offs`).
+The `<Id>Addr` rule of every instance's region is then built from them instead of from a
+flattened literal:
+
+    localparam addr_rule_t Uart1Reg0Addr = '{
+      start_addr: Uart1Addr.start_addr + UartReg0Offs.start_addr,
+      end_addr:   Uart1Addr.start_addr + UartReg0Offs.end_addr
+    };
+
+so nested replication composes (`PAddr` -> `PXAddr` -> `PXUAddr`). All instances must lay the
+file out identically, sizes included (`sv-replica-mismatch` otherwise). Regions of files
+instantiated once keep absolute literals.
 Ids need only be unique among siblings. Struct fields are named by plain id (the struct
 nesting follows the hierarchy), but the package-wide localparam names of a region whose id
 is used more than once are qualified with its path: `periph.uart` -> `PeriphUartAddr`.
@@ -30,6 +50,7 @@ from pathlib import PurePosixPath
 
 from ..diagnostics import Diagnostics
 from ..model import MemoryMap, Region
+from .instances import Instances, check_replicas, collect
 from .options import TargetOptions
 
 _IDENT_RE = re.compile(r"[A-Za-z_][A-Za-z0-9_$]*")
@@ -96,8 +117,9 @@ _Shape = tuple[tuple[str, "_Shape | None"], ...]
 class _Names:
     """Package-wide names of each region; see the module docstring."""
 
-    def __init__(self, mm: MemoryMap) -> None:
+    def __init__(self, mm: MemoryMap, insts: Instances) -> None:
         self.mm = mm
+        self.insts = insts
         self.ambiguous = mm.ambiguous_ids()
         # Regions with children, bottom-up (post-order), in source order.
         self.parents: list[Region] = []
@@ -137,6 +159,11 @@ class _Names:
     def map(self, r: Region) -> str:
         return f"{camel(self.base(r))}Map"
 
+    def offs(self, r: Region) -> str:
+        """Offset rule of a region in a replicated file."""
+        stem = re.sub(r"[^A-Za-z0-9]", "_", r.loc.path.stem)
+        return f"{camel(stem + '_' + '_'.join(self.insts.local_name(r)))}Offs"
+
     def type(self, r: Region) -> str:
         """Struct type of a region with children; shared by every region of its shape."""
         return self._type_of_shape[self._shape[id(r)]]
@@ -150,6 +177,7 @@ def _check_names(mm: MemoryMap, pkg: str, names: _Names, diags: Diagnostics) -> 
             None,
         )
     reserved_types = {"addr_rule_t", "addr_map_t"}
+    first_instance = {src: names.insts.by_file[src][0] for src in names.insts.replicated}
     params: dict[str, Region] = {}
     types: dict[str, Region] = {}
     for r in mm.walk():
@@ -169,6 +197,16 @@ def _check_names(mm: MemoryMap, pkg: str, names: _Names, diags: Diagnostics) -> 
                     child.at("id"),
                 )
         pnames = [names.addr(r)] + ([names.map(r)] if r.children else [])
+        if names.insts.is_replicated(r) and names.insts.of[id(r)] is first_instance[r.loc.path]:
+            offs = names.offs(r)
+            if not _IDENT_RE.fullmatch(offs):
+                diags.error(
+                    "sv-bad-name",
+                    f"offset localparam '{offs}' of '{r.qualname}' is not a valid SystemVerilog "
+                    f"identifier (rename '{r.loc.path.name}')",
+                    r.at("id"),
+                )
+            pnames.append(offs)
         if "AddressMap" in pnames:
             diags.error(
                 "sv-name-clash",
@@ -205,16 +243,36 @@ def _struct(name: str, fields: list[tuple[str, str]]) -> list[str]:
     return ["  typedef struct packed {", *body, f"  }} {name};", ""]
 
 
-def _assign(type_name: str, param: str, items: list[tuple[str, str]]) -> list[str]:
+def _assign(
+    type_name: str, param: str, items: list[tuple[str, str]], comment: str = ""
+) -> list[str]:
     key_w = max(len(k) for k, _ in items) + 1
     body = [f"    {k + ':':<{key_w}} {v}" for k, v in items]
     body = [line + "," for line in body[:-1]] + body[-1:]
-    return [f"  localparam {type_name} {param} = '{{", *body, "  };", ""]
+    head = f"  localparam {type_name} {param} = '{{" + (f"  // {comment}" if comment else "")
+    return [head, *body, "  };", ""]
+
+
+_TOP_NOTE = " (end_addr 0: extends to the top of the address space)"
 
 
 def generate(mm: MemoryMap, diags: Diagnostics, opts: TargetOptions) -> dict[PurePosixPath, str]:
     pkg = f"{opts.name}_address_map_pkg"
-    names = _Names(mm)
+    insts = collect(mm)
+    names = _Names(mm, insts)
+    space_end = 1 << mm.address_bits
+
+    def rel(r: Region, inst) -> tuple[int, int]:
+        return r.start - inst.base, r.end - inst.base
+
+    # Every instance of a replicated file must lay its regions out identically, sizes
+    # included, since the offset rules carry both.
+    check_replicas(
+        insts,
+        diags,
+        "sv-replica-mismatch",
+        lambda r, i: f"+0x{rel(r, i)[0]:X} (size 0x{r.end - r.start:X})",
+    )
     _check_names(mm, pkg, names, diags)
     if diags.errors:
         return {}
@@ -250,20 +308,48 @@ def generate(mm: MemoryMap, diags: Diagnostics, opts: TargetOptions) -> dict[Pur
         "addr_map_t", [("int unsigned", "num")] + [(field_type(r), r.id) for r in mm.regions]
     )
 
-    regions = list(mm.walk())
-    if regions:
-        name_w = max(len(names.addr(r)) for r in regions)
-        space_end = 1 << bits
-        for r in regions:
-            # Exclusive end; 2**AddrWidth does not fit and truncates to 0.
-            end = r.end % space_end
-            rule = f"'{{start_addr: {sv_hex(r.start, bits)}, end_addr: {sv_hex(end, bits)}}}"
-            note = " (end_addr 0: extends to the top of the address space)" if end == 0 else ""
-            lines.append(
-                f"  localparam addr_rule_t {names.addr(r):<{name_w}} = {rule};"
-                f"  // {_comment(r.name)}{note}"
-            )
+    def rule_line(name: str, name_w: int, start: int, end: int, label: str) -> str:
+        # Exclusive end; 2**AddrWidth does not fit and truncates to 0.
+        end %= space_end
+        rule = f"'{{start_addr: {sv_hex(start, bits)}, end_addr: {sv_hex(end, bits)}}}"
+        note = _TOP_NOTE if end == 0 else ""
+        return f"  localparam addr_rule_t {name:<{name_w}} = {rule};  // {_comment(label)}{note}"
+
+    # Offsets of each replicated file, from its first instance.
+    for src, file_insts in insts.by_file.items():
+        if src not in insts.replicated:
+            continue
+        entries = [r for _, r in file_insts[0].entries]
+        bases = list(dict.fromkeys(names.addr(i.parent) if i.parent else "0" for i in file_insts))
+        lines.append(
+            f"  // {src.name}: offsets from the start of each instance ({', '.join(bases)})."
+        )
+        name_w = max(len(names.offs(r)) for r in entries)
+        for r in entries:
+            lines.append(rule_line(names.offs(r), name_w, *rel(r, file_insts[0]), r.name))
         lines.append("")
+
+    regions = list(mm.walk())
+    absolute = [r for r in regions if not insts.is_replicated(r)]
+    if absolute:
+        name_w = max(len(names.addr(r)) for r in absolute)
+        for r in absolute:
+            lines.append(rule_line(names.addr(r), name_w, r.start, r.end, r.name))
+        lines.append("")
+    # Regions of replicated files: instance base + offset. Pre-order, so the base of a
+    # nested instance is declared before it is used.
+    for r in regions:
+        if not insts.is_replicated(r):
+            continue
+        parent = insts.of[id(r)].parent
+        base = f"{names.addr(parent)}.start_addr + " if parent else ""
+        offs = names.offs(r)
+        note = _TOP_NOTE if r.end % space_end == 0 else ""
+        items = [
+            ("start_addr", f"{base}{offs}.start_addr"),
+            ("end_addr", f"{base}{offs}.end_addr"),
+        ]
+        lines += _assign("addr_rule_t", names.addr(r), items, _comment(r.name) + note)
 
     for p in parents:
         addr = names.addr(p)

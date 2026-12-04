@@ -409,3 +409,222 @@ def test_open_ended_child_ending_below_top_keeps_exclusive_end(tmp_path):
     )
     text = next(iter(out.values()))
     assert "'{start_addr: 16'h1800, end_addr: 16'h2000};  // Rest\n" in text
+
+
+# -- replicated files: portable offsets --------------------------------------------------
+
+
+def write_files(tmp_path: Path, regions: str, files: dict[str, str], bits: int = 32) -> Path:
+    for name, text in files.items():
+        p = tmp_path / name
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_text(dedent(text))
+    return write(tmp_path, regions, bits)
+
+
+def test_replicated_file_gets_offsets(uart_map):
+    out, diags = generate(uart_map)
+    assert diags.items == []
+    text = out[PurePosixPath("soc_address_map_pkg.sv")]
+    # One set of offset rules, relative to the start of each instance; `data` (inside
+    # `fifo`) is relative to the instance too, as in the C target.
+    assert (
+        "  // uart.yml: offsets from the start of each instance (Uart0Addr, Uart1Addr).\n"
+        "  localparam addr_rule_t UartReg0Offs = "
+        "'{start_addr: 32'h0000_0000, end_addr: 32'h0000_0004};  // Register 0\n"
+        "  localparam addr_rule_t UartReg1Offs = "
+        "'{start_addr: 32'h0000_0004, end_addr: 32'h0000_0008};  // Register 1\n"
+        "  localparam addr_rule_t UartFifoOffs = "
+        "'{start_addr: 32'h0000_0100, end_addr: 32'h0000_0200};  // FIFO\n"
+        "  localparam addr_rule_t UartDataOffs = "
+        "'{start_addr: 32'h0000_0180, end_addr: 32'h0000_0184};  // Data\n"
+    ) in text
+    # Instance bases stay absolute; addresses inside the instances are composed.
+    assert "localparam addr_rule_t Uart1Addr = '{start_addr: 32'h3001_0000," in text
+    assert (
+        "  localparam addr_rule_t Uart1FifoDataAddr = '{  // Data\n"
+        "    start_addr: Uart1Addr.start_addr + UartDataOffs.start_addr,\n"
+        "    end_addr:   Uart1Addr.start_addr + UartDataOffs.end_addr\n"
+        "  };\n"
+    ) in text
+    assert "32'h3001_0180" not in text  # never flattened
+    checker = dedent(
+        """\
+        module check;
+          import soc_address_map_pkg::*;
+          if (AddressMap.uart1.reg1.start_addr != 32'h3001_0004) $error("uart1 reg1 start");
+          if (AddressMap.uart1.reg1.end_addr != 32'h3001_0008) $error("uart1 reg1 end");
+          if (AddressMap.uart0.fifo.data.start_addr != 32'h3000_0180) $error("uart0 data");
+          if (Uart1FifoDataAddr.end_addr != 32'h3001_0184) $error("uart1 data end");
+          if (Uart1FifoMap.data != Uart1FifoDataAddr) $error("uart1 fifo map");
+        endmodule
+        """
+    )
+    assert elaborate([*out.values(), checker]) == []
+
+
+def test_nested_replication_composes_offsets(tmp_path):
+    # pair.yml holds two copies of sub.yml and is itself included twice.
+    out, diags = generate(
+        write_files(
+            tmp_path,
+            """\
+            - { id: p, name: P, start: 0x1000, size: 0x1000, children: [ { include: pair.yml } ] }
+            - { id: q, name: Q, start: 0x2000, size: 0x1000, children: [ { include: pair.yml } ] }
+            """,
+            {
+                "pair.yml": """\
+                    regions:
+                      - { id: x, name: X, size: 0x100, children: [ { include: sub.yml } ] }
+                      - { id: y, name: Y, size: 0x100, children: [ { include: sub.yml } ] }
+                    """,
+                "sub.yml": "regions:\n  - { id: pad, name: Pad, size: 0x10 }\n"
+                "  - { id: u, name: U, size: 4 }\n",
+            },
+            bits=16,
+        )
+    )
+    assert diags.items == []
+    text = out[PurePosixPath("soc_address_map_pkg.sv")]
+    assert "// pair.yml: offsets from the start of each instance (PAddr, QAddr)." in text
+    assert "each instance (PXAddr, PYAddr, QXAddr, QYAddr)." in text
+    assert "localparam addr_rule_t PairYOffs = '{start_addr: 16'h0100, end_addr: 16'h0200};" in text
+    assert "SubUOffs   = '{start_addr: 16'h0010, end_addr: 16'h0014};" in text
+    assert "    start_addr: PAddr.start_addr + PairYOffs.start_addr,\n" in text
+    assert "    start_addr: QYAddr.start_addr + SubUOffs.start_addr,\n" in text
+    checker = dedent(
+        """\
+        module check;
+          import soc_address_map_pkg::*;
+          if (AddressMap.q.y.u.start_addr != 16'h2110) $error("q.y.u start");
+          if (AddressMap.q.y.u.end_addr != 16'h2114) $error("q.y.u end");
+          if (AddressMap.p.x.pad.start_addr != 16'h1000) $error("p.x.pad");
+        endmodule
+        """
+    )
+    assert elaborate([*out.values(), checker]) == []
+
+
+def test_ids_repeated_within_a_replica_are_qualified_locally(tmp_path):
+    out, diags = generate(
+        write_files(
+            tmp_path,
+            """\
+            - { id: p, name: P, start: 0x000, size: 0x100, children: [ { include: sub.yml } ] }
+            - { id: q, name: Q, start: 0x100, size: 0x100, children: [ { include: sub.yml } ] }
+            """,
+            {
+                "sub.yml": """\
+                    regions:
+                      - { id: a, name: A, size: 0x10, children: [ { id: ctrl, name: C, size: 4 } ] }
+                      - { id: b, name: B, size: 0x10, children: [ { id: ctrl, name: C, size: 4 } ] }
+                    """
+            },
+            bits=16,
+        )
+    )
+    assert diags.items == []
+    text = out[PurePosixPath("soc_address_map_pkg.sv")]
+    assert "localparam addr_rule_t SubACtrlOffs = '{start_addr: 16'h0000," in text
+    assert "localparam addr_rule_t SubBCtrlOffs = '{start_addr: 16'h0010," in text
+    assert "    end_addr:   QAddr.start_addr + SubBCtrlOffs.end_addr\n" in text
+    assert elaborate(list(out.values())) == []
+
+
+def test_replicas_at_different_offsets_are_rejected(tmp_path):
+    out, diags = generate(
+        write_files(
+            tmp_path,
+            """\
+            - id: p
+              name: P
+              start: 0
+              size: 0x100
+              children:
+                - { id: pre, name: Pre, size: 0x10 }
+                - include: sub.yml
+            - { id: q, name: Q, start: 0x100, size: 0x100, children: [ { include: sub.yml } ] }
+            """,
+            {"sub.yml": "regions:\n  - { id: u, name: U, size: 4 }\n"},
+        )
+    )
+    assert out == {}
+    assert diags.codes() == ["sv-replica-mismatch"]
+    assert "'p.u' is at +0x10 (size 0x4) and 'q.u' at +0x0 (size 0x4)" in diags.items[0].message
+
+
+def test_replicas_with_different_sizes_are_rejected(tmp_path):
+    # An open-ended region fills its wrapper, so differently sized wrappers differ.
+    out, diags = generate(
+        write_files(
+            tmp_path,
+            """\
+            - { id: p, name: P, start: 0x000, size: 0x100, children: [ { include: sub.yml } ] }
+            - { id: q, name: Q, start: 0x100, size: 0x200, children: [ { include: sub.yml } ] }
+            """,
+            {"sub.yml": "regions:\n  - { id: u, name: U, start: 0 }\n"},
+        )
+    )
+    assert out == {}
+    assert diags.codes() == ["sv-replica-mismatch"]
+
+
+def test_offset_name_clash_across_replicated_files(tmp_path):
+    # Two replicated files with the same stem in different directories.
+    regs = "regions:\n  - { id: r0, name: R0, size: 4 }\n"
+    out, diags = generate(
+        write_files(
+            tmp_path,
+            """\
+            - { id: p, name: P, start: 0x000, size: 0x100, children: [ { include: a/uart.yml } ] }
+            - { id: q, name: Q, start: 0x100, size: 0x100, children: [ { include: a/uart.yml } ] }
+            - { id: r, name: R, start: 0x200, size: 0x100, children: [ { include: b/uart.yml } ] }
+            - { id: s, name: S, start: 0x300, size: 0x100, children: [ { include: b/uart.yml } ] }
+            """,
+            {"a/uart.yml": regs, "b/uart.yml": regs},
+        )
+    )
+    assert out == {}
+    assert diags.codes() == ["sv-name-clash"]
+    assert "'UartR0Offs'" in diags.items[0].message
+
+
+def test_offset_name_must_be_an_identifier(tmp_path):
+    _, diags = generate(
+        write_files(
+            tmp_path,
+            """\
+            - { id: p, name: P, start: 0x000, size: 0x100, children: [ { include: 2x.yml } ] }
+            - { id: q, name: Q, start: 0x100, size: 0x100, children: [ { include: 2x.yml } ] }
+            """,
+            {"2x.yml": "regions:\n  - { id: u, name: U, size: 4 }\n"},
+        )
+    )
+    assert diags.codes() == ["sv-bad-name"]
+
+
+def test_replicated_region_at_top_of_space_truncates(tmp_path):
+    out, diags = generate(
+        write_files(
+            tmp_path,
+            """\
+            - { id: p, name: P, start: 0xE000, size: 0x1000, children: [ { include: sub.yml } ] }
+            - { id: q, name: Q, start: 0xF000, children: [ { include: sub.yml } ] }
+            """,
+            {"sub.yml": "regions:\n  - { id: u, name: U, start: 0x800, size: 0x800 }\n"},
+            bits=16,
+        )
+    )
+    assert diags.items == []
+    text = out[PurePosixPath("soc_address_map_pkg.sv")]
+    assert "localparam addr_rule_t QUAddr = '{  // U (end_addr 0: extends to the top" in text
+    checker = dedent(
+        """\
+        module check;
+          import soc_address_map_pkg::*;
+          if (QUAddr.start_addr != 16'hF800 || QUAddr.end_addr != 0) $error("q.u");
+          if (PUAddr.end_addr != 16'hF000) $error("p.u");
+        endmodule
+        """
+    )
+    assert elaborate([*out.values(), checker]) == []
