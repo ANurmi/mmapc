@@ -5,16 +5,17 @@ without `size`, extend to the end of their parent or of the address space), and 
 `start` of children that omit it: such a child is placed right after its preceding
 sibling in source order, or at its parent's start if it is the first child.
 
-Explicit starts are relative to the source file's *base*: 0 for the top file and files
-included at the top level, else the start of the region the file is included under. So a file
-such as `uart.yml` can be included under `uart0` and `uart1` and its `start`s are register
-offsets in both. A region opens a new base when it is written in a different file than its
-parent; its same-file descendants share it.
+An explicit `start` is always an absolute address, in every file. So a source file that is
+replicated (instantiated more than once, e.g. `uart.yml` included under `uart0` and
+`uart1`; see `instances`) cannot contain any: each copy would claim the same addresses. Its
+regions must be placed implicitly, which lays every copy out the same way relative to the
+region it is included under (`replicated-start` otherwise; layout is then skipped).
 """
 
 from __future__ import annotations
 
 from .diagnostics import Diagnostics
+from .instances import collect
 from .model import MemoryMap, Region
 
 
@@ -33,18 +34,40 @@ class _Analyzer:
     def run(self) -> None:
         space_end = 1 << self.mm.address_bits
         self.set_paths(self.mm.regions, ())
-        self.layout(self.mm.regions, 0, space_end, None, 0)
+        if self.replicated_starts():
+            self.layout(self.mm.regions, 0, space_end, None)
         self.unique(self.mm.regions)
+
+    def replicated_starts(self) -> bool:
+        """Report explicit starts in replicated files; True if there are none."""
+        insts = collect(self.mm)
+        ok = True
+        for src, file_insts in insts.by_file.items():
+            if src not in insts.replicated:
+                continue
+            parents = ", ".join(
+                f"'{i.parent.qualname}'" if i.parent else "the top level" for i in file_insts
+            )
+            for _, r in file_insts[0].entries:
+                if r.implicit_start:
+                    continue
+                ok = False
+                self.diags.error(
+                    "replicated-start",
+                    f"region '{r.id}' in '{src.name}' has an explicit start, but "
+                    f"'{src.name}' is instantiated {len(file_insts)} times (under {parents}) "
+                    "and a start is an absolute address; leave out 'start' and give 'size' "
+                    "so each copy is placed after its preceding sibling",
+                    r.at("start"),
+                )
+        return ok
 
     def set_paths(self, regions: list[Region], prefix: tuple[str, ...]) -> None:
         for r in regions:
             r.path = (*prefix, r.id)
             self.set_paths(r.children, r.path)
 
-    def layout(
-        self, regions: list[Region], lo: int, hi: int, parent: Region | None, base: int
-    ) -> None:
-        """`base` is what explicit starts written in the parent's file are relative to."""
+    def layout(self, regions: list[Region], lo: int, hi: int, parent: Region | None) -> None:
         container = (
             f"parent '{parent.qualname}' {self.span(lo, hi)}"
             if parent
@@ -54,8 +77,6 @@ class _Analyzer:
         prev: Region | None = None
         for r in regions:
             how = ""
-            # Included under `parent` from another file: its starts are relative to `parent`.
-            r_base = parent.start if parent and r.loc.path != parent.loc.path else base
             if r.implicit_start:
                 if cursor is None:
                     # The previous sibling could not be placed (already reported).
@@ -63,9 +84,6 @@ class _Analyzer:
                     continue
                 r.start = cursor
                 how = f" (implicitly, after '{prev.id}')" if prev else " (implicitly)"
-            elif r_base:
-                how = f" (0x{r.start:X} from the start of '{parent.qualname}')"
-                r.start += r_base
             prev, cursor = r, None
             if not lo <= r.start < hi:
                 self.diags.error(
@@ -91,7 +109,7 @@ class _Analyzer:
                     )
             # Don't place a following implicit sibling after a region that already overflows.
             cursor = r.end if r.end <= hi else None
-            self.layout(r.children, r.start, r.end, r, r_base)
+            self.layout(r.children, r.start, r.end, r)
         self.overlaps(regions)
 
     def overlaps(self, regions: list[Region]) -> None:

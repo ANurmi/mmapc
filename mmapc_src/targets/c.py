@@ -37,8 +37,8 @@ from collections import Counter
 from pathlib import Path, PurePosixPath
 
 from ..diagnostics import Diagnostics
+from ..instances import Instance, check_replicas, collect
 from ..model import MemoryMap, Region
-from .instances import Instance, check_replicas, collect
 from .options import TargetOptions
 
 _U32_MAX = 0xFFFF_FFFF

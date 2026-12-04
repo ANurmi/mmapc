@@ -378,10 +378,11 @@ def test_replicated_peripheral_with_register_offsets(uart_map):
     assert diags.items == []
     uart_h = out[PurePosixPath("uart.h")]
     for line in [
-        "#define UART_REG0_OFFS 0x000UL  /* Register 0 */",
-        "#define UART_REG1_OFFS 0x004UL  /* Register 1 */",
-        "#define UART_FIFO_OFFS 0x100UL  /* FIFO */",
-        "#define UART_DATA_OFFS 0x180UL  /* Data */",
+        "#define UART_REG0_OFFS 0x0UL  /* Register 0 */",
+        "#define UART_REG1_OFFS 0x4UL  /* Register 1 */",
+        "#define UART_FIFO_OFFS 0x8UL  /* FIFO */",
+        "#define UART_CTRL_OFFS 0x8UL  /* Control */",
+        "#define UART_DATA_OFFS 0xCUL  /* Data */",
     ]:
         assert line in uart_h
     top_h = out[PurePosixPath("top.h")]

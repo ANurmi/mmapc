@@ -435,9 +435,11 @@ def test_replicated_file_gets_offsets(uart_map):
         "  localparam addr_rule_t UartReg1Offs = "
         "'{start_addr: 32'h0000_0004, end_addr: 32'h0000_0008};  // Register 1\n"
         "  localparam addr_rule_t UartFifoOffs = "
-        "'{start_addr: 32'h0000_0100, end_addr: 32'h0000_0200};  // FIFO\n"
+        "'{start_addr: 32'h0000_0008, end_addr: 32'h0000_0108};  // FIFO\n"
+        "  localparam addr_rule_t UartCtrlOffs = "
+        "'{start_addr: 32'h0000_0008, end_addr: 32'h0000_000C};  // Control\n"
         "  localparam addr_rule_t UartDataOffs = "
-        "'{start_addr: 32'h0000_0180, end_addr: 32'h0000_0184};  // Data\n"
+        "'{start_addr: 32'h0000_000C, end_addr: 32'h0000_0010};  // Data\n"
     ) in text
     # Instance bases stay absolute; addresses inside the instances are composed.
     assert "localparam addr_rule_t Uart1Addr = '{start_addr: 32'h3001_0000," in text
@@ -447,15 +449,15 @@ def test_replicated_file_gets_offsets(uart_map):
         "    end_addr:   Uart1Addr.start_addr + UartDataOffs.end_addr\n"
         "  };\n"
     ) in text
-    assert "32'h3001_0180" not in text  # never flattened
+    assert "32'h3001_000C" not in text  # never flattened
     checker = dedent(
         """\
         module check;
           import soc_address_map_pkg::*;
           if (AddressMap.uart1.reg1.start_addr != 32'h3001_0004) $error("uart1 reg1 start");
           if (AddressMap.uart1.reg1.end_addr != 32'h3001_0008) $error("uart1 reg1 end");
-          if (AddressMap.uart0.fifo.data.start_addr != 32'h3000_0180) $error("uart0 data");
-          if (Uart1FifoDataAddr.end_addr != 32'h3001_0184) $error("uart1 data end");
+          if (AddressMap.uart0.fifo.data.start_addr != 32'h3000_000C) $error("uart0 data");
+          if (Uart1FifoDataAddr.end_addr != 32'h3001_0010) $error("uart1 data end");
           if (Uart1FifoMap.data != Uart1FifoDataAddr) $error("uart1 fifo map");
         endmodule
         """
@@ -550,23 +552,7 @@ def test_replicas_at_different_offsets_are_rejected(tmp_path):
     )
     assert out == {}
     assert diags.codes() == ["sv-replica-mismatch"]
-    assert "'p.u' is at +0x10 (size 0x4) and 'q.u' at +0x0 (size 0x4)" in diags.items[0].message
-
-
-def test_replicas_with_different_sizes_are_rejected(tmp_path):
-    # An open-ended region fills its wrapper, so differently sized wrappers differ.
-    out, diags = generate(
-        write_files(
-            tmp_path,
-            """\
-            - { id: p, name: P, start: 0x000, size: 0x100, children: [ { include: sub.yml } ] }
-            - { id: q, name: Q, start: 0x100, size: 0x200, children: [ { include: sub.yml } ] }
-            """,
-            {"sub.yml": "regions:\n  - { id: u, name: U, start: 0 }\n"},
-        )
-    )
-    assert out == {}
-    assert diags.codes() == ["sv-replica-mismatch"]
+    assert "'p.u' is at +0x10 and 'q.u' at +0x0" in diags.items[0].message
 
 
 def test_offset_name_clash_across_replicated_files(tmp_path):
@@ -611,7 +597,10 @@ def test_replicated_region_at_top_of_space_truncates(tmp_path):
             - { id: p, name: P, start: 0xE000, size: 0x1000, children: [ { include: sub.yml } ] }
             - { id: q, name: Q, start: 0xF000, children: [ { include: sub.yml } ] }
             """,
-            {"sub.yml": "regions:\n  - { id: u, name: U, start: 0x800, size: 0x800 }\n"},
+            {
+                "sub.yml": "regions:\n  - { id: pad, name: Pad, size: 0x800 }\n"
+                "  - { id: u, name: U, size: 0x800 }\n"
+            },
             bits=16,
         )
     )

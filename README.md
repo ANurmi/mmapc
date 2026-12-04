@@ -65,7 +65,9 @@ A file with only `regions:`, like `peripherals.yml` above, can also be the sourc
 
 - A child region can leave out `start` if it gives a `size`. It's then placed right after the previous sibling in source order, or at the parent's start if it's the first child. Top-level regions always need a `start`.
 
-- A file can be included more than once. This is the preferred way to instantiate a peripheral several times: include it under one region per instance. `start`s in an included file are relative to the start of the region it is included under, so they are offsets within the peripheral (a file included at the top level keeps absolute addresses):
+- A `start` is always an absolute address, in every file, including included ones.
+
+- A file can be included more than once. This is the preferred way to instantiate a peripheral several times: include it under one region per instance. Because `start`s are absolute, a file that ends up instantiated more than once (directly, or because a file that includes it is) can't contain any; lint reports `replicated-start`. Give every region a `size` instead, and they are laid out in source order from the start of the region the file is included under (padding gaps with explicit filler regions):
 
   ```yaml
   # top.yml
@@ -73,8 +75,8 @@ A file with only `regions:`, like `peripherals.yml` above, can also be the sourc
       - { id: uart1, name: UART1, start: 0x30010000, size: 64K, children: [ { include: uart.yml } ] }
   # uart.yml
   regions:
-    - { id: reg0, name: Register 0, start: 0x0, size: 4 }
-    - { id: reg2, name: Register 2, start: 0x8, size: 4 }
+    - { id: reg0, name: Register 0, size: 4 }   # at the start of uart0 / uart1
+    - { id: reg1, name: Register 1, size: 4 }   # right after reg0
   ```
 
 - `id` must be a valid identifier and unique among its siblings. Regions under different parents may share an id, so you can include the same subsystem file under several parents. The hierarchy tells them apart, e.g. `sub_a.uart` and `sub_b.uart`. `name` is a free-form label.

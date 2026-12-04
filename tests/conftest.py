@@ -45,7 +45,8 @@ def replicated_map(tmp_path: Path) -> Path:
 
 
 # The preferred way to instantiate a peripheral several times: one file, included under one
-# wrapper region per instance. Its `start`s are offsets from the wrapper's start.
+# wrapper region per instance. A replicated file has no `start`s (they would be absolute
+# addresses): its regions are placed in source order from the wrapper's start.
 UART_TOP = """\
 memory:
   address_bits: 32
@@ -68,14 +69,14 @@ memory:
 
 UART_SUB = """\
 regions:
-  - { id: reg0, name: Register 0, start: 0x0, size: 4 }
-  - { id: reg1, name: Register 1, size: 4 }   # implicit: right after reg0
+  - { id: reg0, name: Register 0, size: 4 }   # at the wrapper's start
+  - { id: reg1, name: Register 1, size: 4 }   # right after reg0
   - id: fifo
     name: FIFO
-    start: 0x100
     size: 0x100
     children:
-      - { id: data, name: Data, start: 0x180, size: 4 }   # also relative to the instance
+      - { id: ctrl, name: Control, size: 4 }
+      - { id: data, name: Data, size: 4 }
 """
 
 

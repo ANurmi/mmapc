@@ -26,8 +26,10 @@ flattened literal:
       end_addr:   Uart1Addr.start_addr + UartReg0Offs.end_addr
     };
 
-so nested replication composes (`PAddr` -> `PXAddr` -> `PXUAddr`). All instances must lay the
-file out identically, sizes included (`sv-replica-mismatch` otherwise). Regions of files
+so nested replication composes (`PAddr` -> `PXAddr` -> `PXUAddr`). A replicated file has no
+`start`s (lint's `replicated-start`), so its regions all have sizes and are laid out in source
+order; all instances must still be at the same offsets, which fails only when the including
+file puts other siblings before an include (`sv-replica-mismatch`). Regions of files
 instantiated once keep absolute literals.
 Ids need only be unique among siblings. Struct fields are named by plain id (the struct
 nesting follows the hierarchy), but the package-wide localparam names of a region whose id
@@ -49,8 +51,8 @@ import re
 from pathlib import PurePosixPath
 
 from ..diagnostics import Diagnostics
+from ..instances import Instances, check_replicas, collect
 from ..model import MemoryMap, Region
-from .instances import Instances, check_replicas, collect
 from .options import TargetOptions
 
 _IDENT_RE = re.compile(r"[A-Za-z_][A-Za-z0-9_$]*")
@@ -265,14 +267,9 @@ def generate(mm: MemoryMap, diags: Diagnostics, opts: TargetOptions) -> dict[Pur
     def rel(r: Region, inst) -> tuple[int, int]:
         return r.start - inst.base, r.end - inst.base
 
-    # Every instance of a replicated file must lay its regions out identically, sizes
-    # included, since the offset rules carry both.
-    check_replicas(
-        insts,
-        diags,
-        "sv-replica-mismatch",
-        lambda r, i: f"+0x{rel(r, i)[0]:X} (size 0x{r.end - r.start:X})",
-    )
+    # Every instance of a replicated file must place its regions at the same offsets. (Sizes
+    # always match: a replicated file has no `start`s, so all its regions have a `size`.)
+    check_replicas(insts, diags, "sv-replica-mismatch", lambda r, i: f"+0x{rel(r, i)[0]:X}")
     _check_names(mm, pkg, names, diags)
     if diags.errors:
         return {}

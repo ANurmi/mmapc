@@ -743,7 +743,7 @@ def test_cli_lint_only_flag(argv, capsys):
     assert capsys.readouterr().out.startswith("Memory map")
 
 
-def test_replicated_include_starts_are_relative(uart_map):
+def test_replicated_include_is_placed_from_each_parent(uart_map):
     mm, diags = lint(uart_map)
     assert diags.items == [], [d.render() for d in diags.items]
     got = {r.qualname: (r.start, r.end) for r in mm.walk()}
@@ -751,11 +751,65 @@ def test_replicated_include_starts_are_relative(uart_map):
         name = "uart0" if base == 0x3000_0000 else "uart1"
         assert got[f"{name}.reg0"] == (base, base + 4)
         assert got[f"{name}.reg1"] == (base + 4, base + 8)
-        assert got[f"{name}.fifo"] == (base + 0x100, base + 0x200)
-        assert got[f"{name}.fifo.data"] == (base + 0x180, base + 0x184)
+        assert got[f"{name}.fifo"] == (base + 8, base + 0x108)
+        assert got[f"{name}.fifo.data"] == (base + 0xC, base + 0x10)
 
 
-def test_relative_start_out_of_bounds_mentions_offset(tmp_path):
+REPLICATED_PAIR_TOP = """\
+- { id: p, name: P, start: 0x1000, size: 0x100, children: [{include: sub.yml}] }
+- { id: q, name: Q, start: 0x1100, size: 0x100, children: [{include: sub.yml}] }
+"""
+
+
+def test_replicated_file_cannot_have_starts(tmp_path):
+    sub = """\
+        regions:
+          - { id: a, name: A, size: 4 }
+          - { id: b, name: B, start: 0x1004, size: 4, children: [{ id: c, name: C, start: 0x1004, size: 4 }] }
+        """  # noqa: E501
+    mm, diags = lint(write(tmp_path, {"top.yml": top(REPLICATED_PAIR_TOP), "sub.yml": sub}))
+    # Reported once per source region (not per copy), with no layout errors on top.
+    assert diags.codes() == ["replicated-start", "replicated-start"]
+    first = diags.items[0]
+    assert (first.loc.path.name, first.loc.line) == ("sub.yml", 3)
+    assert "region 'b' in 'sub.yml' has an explicit start" in first.message
+    assert "instantiated 2 times (under 'p', 'q')" in first.message
+
+
+def test_replicated_through_a_replicated_ancestor(tmp_path):
+    # sub.yml is included once, but by a file that is itself included twice.
+    files = {
+        "top.yml": top(REPLICATED_PAIR_TOP.replace("sub.yml", "mid.yml")),
+        "mid.yml": "regions:\n  - { id: m, name: M, size: 0x10, children: [{include: sub.yml}] }\n",
+        "sub.yml": "regions:\n  - { id: r, name: R, start: 0x1000, size: 4 }\n",
+    }
+    _, diags = lint(write(tmp_path, files))
+    assert diags.codes() == ["replicated-start"]
+    assert "instantiated 2 times (under 'p.m', 'q.m')" in diags.items[0].message
+
+
+def test_replicated_file_without_size_is_rejected(tmp_path):
+    # Without `start`, a region needs `size`: an open-ended region can't be replicated.
+    sub = "regions:\n  - { id: r, name: R }\n"
+    _, diags = lint(write(tmp_path, {"top.yml": top(REPLICATED_PAIR_TOP), "sub.yml": sub}))
+    assert set(diags.codes()) == {"missing-size"}  # the loader reports it per include
+
+
+def test_nested_include_starts_are_absolute(tmp_path):
+    files = {
+        "top.yml": top(
+            """\
+            - { id: p, name: P, start: 0x1000, size: 0x100, children: [{include: sub.yml}] }
+            """
+        ),
+        "sub.yml": "regions:\n  - { id: r, name: R, start: 0x1080, size: 4 }\n",
+    }
+    mm, diags = lint(write(tmp_path, files))
+    assert diags.items == []
+    assert starts(mm)["r"] == (0x1080, 0x1084)
+
+
+def test_nested_include_start_out_of_bounds(tmp_path):
     files = {
         "top.yml": top(
             """\
@@ -764,9 +818,9 @@ def test_relative_start_out_of_bounds_mentions_offset(tmp_path):
         ),
         "sub.yml": "regions:\n  - { id: r, name: R, start: 0x200, size: 4 }\n",
     }
-    mm, diags = lint(write(tmp_path, files))
+    _, diags = lint(write(tmp_path, files))
     assert diags.codes() == ["out-of-bounds"]
-    assert "starts at 0x00001200 (0x200 from the start of 'p')" in diags.items[0].message
+    assert "starts at 0x00000200, outside parent 'p'" in diags.items[0].message
 
 
 def test_top_level_include_starts_stay_absolute(tmp_path):
